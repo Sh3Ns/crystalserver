@@ -159,11 +159,15 @@ Storage = {
 	},
 
 	Imbuement = 30004,
+	FountainOfLife = 30016,
 }
 
 GlobalStorage = {
 	ExampleQuest = {
 		Example = 60000,
+	},
+	Quest = {
+		Inquisition = 65013,
 	},
 	KeysUpdate = 40000, -- Reserved storage from 40000 - 40000
 }

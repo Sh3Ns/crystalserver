@@ -2471,14 +2471,6 @@ void ProtocolGame::sendItemInspection(uint16_t itemId, uint8_t itemCount, const 
 	writeToOutputBuffer(msg);
 }
 
-void ProtocolGame::parseFriendSystemAction(NetworkMessage &msg) {
-	uint8_t state = msg.getByte();
-	if (state == 0x0E) {
-		uint8_t titleId = msg.getByte();
-		g_game().playerFriendSystemAction(player, state, titleId);
-	}
-}
-
 void ProtocolGame::parseCyclopediaCharacterInfo(NetworkMessage &msg) {
 	if (oldProtocol) {
 		return;
@@ -2495,6 +2487,13 @@ void ProtocolGame::parseCyclopediaCharacterInfo(NetworkMessage &msg) {
 	}
 	if (characterID == 0) {
 		characterID = player->getID();
+	}
+	if (msg.isOverrun()) {
+		return;
+	}
+	if (characterInfoType == CYCLOPEDIA_CHARACTERINFO_INSPECTION && characterID != player->getID()) {
+		inspectSocialCharacter(characterID);
+		return;
 	}
 	g_game().playerCyclopediaCharacterInfo(player, characterID, characterInfoType, entriesPerPage, page);
 }
@@ -3104,8 +3103,13 @@ void ProtocolGame::parsePartyAnalyzerAction(NetworkMessage &msg) const {
 	} else if (action == PARTYANALYZERACTION_PRICETYPE) {
 		party->switchAnalyzerPriceType();
 	} else if (action == PARTYANALYZERACTION_PRICEVALUE) {
-		auto size = msg.get<uint16_t>();
-		for (uint16_t i = 1; i <= size; i++) {
+		const auto size = msg.get<uint16_t>();
+		// each entry is u16 itemId + u64 price; reject counts the payload cannot hold
+		static constexpr int32_t entrySize = sizeof(uint16_t) + sizeof(uint64_t);
+		if (!msg.canRead(static_cast<int32_t>(size) * entrySize)) {
+			return;
+		}
+		for (uint16_t i = 0; i < size; ++i) {
 			auto itemId = msg.get<uint16_t>();
 			auto price = msg.get<uint64_t>();
 			player->setItemCustomPrice(itemId, price);
@@ -4259,16 +4263,21 @@ void ProtocolGame::parseCyclopediaMapAction(NetworkMessage &msg, uint8_t recvbyt
 		body.push_back(msg.getByte());
 	}
 	size_t p = 0;
-	auto readVarint = [&](uint64_t &value) -> bool {
+	// reads one varint without going past `limit` (the end of the body or of the current field)
+	auto readVarint = [&](uint64_t &value, size_t limit) -> bool {
 		value = 0;
 		int shift = 0;
-		while (p < body.size()) {
+		while (p < limit) {
 			const uint8_t b = body[p++];
 			value |= static_cast<uint64_t>(b & 0x7F) << shift;
 			if (!(b & 0x80)) {
 				return true;
 			}
 			shift += 7;
+			// a uint64 varint has at most 10 bytes; a longer one would shift past 63 bits
+			if (shift >= 64) {
+				return false;
+			}
 		}
 		return false;
 	};
@@ -4278,34 +4287,38 @@ void ProtocolGame::parseCyclopediaMapAction(NetworkMessage &msg, uint8_t recvbyt
 	std::string dump;
 	while (p < body.size()) {
 		uint64_t tag;
-		if (!readVarint(tag)) {
+		if (!readVarint(tag, body.size())) {
 			break;
 		}
 		const auto fn = static_cast<uint32_t>(tag >> 3);
 		const auto wt = static_cast<uint32_t>(tag & 7);
 		if (wt == 0) {
 			uint64_t v;
-			if (!readVarint(v)) {
+			if (!readVarint(v, body.size())) {
 				break;
 			}
 			top[fn] = v;
 			dump += fmt::format("f{}={} ", fn, v);
 		} else if (wt == 2) {
 			uint64_t ln;
-			if (!readVarint(ln)) {
+			if (!readVarint(ln, body.size())) {
 				break;
 			}
-			const size_t end = std::min(body.size(), p + static_cast<size_t>(ln));
+			// compare against the remaining bytes before adding, so p + ln cannot wrap and move p backwards
+			if (ln > body.size() - p) {
+				break;
+			}
+			const size_t end = p + static_cast<size_t>(ln);
 			while (p < end) {
 				uint64_t tag2;
-				if (!readVarint(tag2)) {
+				if (!readVarint(tag2, end)) {
 					break;
 				}
 				if ((tag2 & 7) != 0) {
 					break;
 				}
 				uint64_t v2;
-				if (!readVarint(v2)) {
+				if (!readVarint(v2, end)) {
 					break;
 				}
 				nested[fn][static_cast<uint32_t>(tag2 >> 3)] = v2;
@@ -4878,10 +4891,13 @@ void ProtocolGame::sendCyclopediaCharacterStoreSummary() {
 	writeToOutputBuffer(msg);
 }
 
-void ProtocolGame::sendCyclopediaCharacterInspection() {
+void ProtocolGame::sendCyclopediaCharacterInspection(const std::shared_ptr<Player> &target) {
 	if (!player || oldProtocol) {
 		return;
 	}
+
+	const auto &subject = target ? target : player;
+	const bool ownCharacter = subject == player;
 
 	NetworkMessage msg;
 	msg.addByte(0xDA);
@@ -4891,7 +4907,7 @@ void ProtocolGame::sendCyclopediaCharacterInspection() {
 	auto startInventory = msg.getBufferPosition();
 	msg.skipBytes(1);
 	for (std::underlying_type<Slots_t>::type slot = CONST_SLOT_FIRST; slot <= CONST_SLOT_LAST; slot++) {
-		std::shared_ptr<Item> inventoryItem = player->getInventoryItem(static_cast<Slots_t>(slot));
+		std::shared_ptr<Item> inventoryItem = subject->getInventoryItem(static_cast<Slots_t>(slot));
 		if (inventoryItem) {
 			++inventoryItems;
 
@@ -4925,8 +4941,8 @@ void ProtocolGame::sendCyclopediaCharacterInspection() {
 			}
 		}
 	}
-	msg.addString(player->getName());
-	AddOutfit(msg, player->getDefaultOutfit(), false);
+	msg.addString(subject->getName());
+	AddOutfit(msg, subject->getDefaultOutfit(), false);
 
 	// Player overall summary
 	uint8_t playerDescriptionSize = 0;
@@ -4934,31 +4950,31 @@ void ProtocolGame::sendCyclopediaCharacterInspection() {
 	msg.skipBytes(1);
 
 	// Player title
-	if (player->title()->getCurrentTitle() != 0) {
+	if (subject->title()->getCurrentTitle() != 0) {
 		playerDescriptionSize++;
 		msg.addString("Character Title");
-		msg.addString(player->title()->getCurrentTitleName());
+		msg.addString(subject->title()->getCurrentTitleName());
 	}
 
 	// Level description
 	playerDescriptionSize++;
 	msg.addString("Level");
-	msg.addString(std::to_string(player->getLevel()));
+	msg.addString(std::to_string(subject->getLevel()));
 
 	// Vocation description
 	playerDescriptionSize++;
 	msg.addString("Vocation");
-	msg.addString(player->getVocation()->getVocName());
+	msg.addString(subject->getVocation()->getVocName());
 
 	// Loyalty title
-	if (!player->getLoyaltyTitle().empty()) {
+	if (ownCharacter && !subject->getLoyaltyTitle().empty()) {
 		playerDescriptionSize++;
 		msg.addString("Loyalty Title");
-		msg.addString(player->getLoyaltyTitle());
+		msg.addString(subject->getLoyaltyTitle());
 	}
 
 	// Marriage description
-	if (const auto spouseId = player->getMarriageSpouse(); spouseId > 0) {
+	if (const auto spouseId = subject->getMarriageSpouse(); ownCharacter && spouseId > 0) {
 		if (const auto &spouse = g_game().getPlayerByID(spouseId, true); spouse) {
 			playerDescriptionSize++;
 			msg.addString("Married to");
@@ -4967,8 +4983,8 @@ void ProtocolGame::sendCyclopediaCharacterInspection() {
 	}
 
 	// Prey description
-	for (uint8_t slotId = PreySlot_First; slotId <= PreySlot_Last; slotId++) {
-		if (const auto &slot = player->getPreySlotById(static_cast<PreySlot_t>(slotId));
+	for (uint8_t slotId = PreySlot_First; ownCharacter && slotId <= PreySlot_Last; slotId++) {
+		if (const auto &slot = subject->getPreySlotById(static_cast<PreySlot_t>(slotId));
 		    slot && slot->isOccupied()) {
 			playerDescriptionSize++;
 			std::string activePrey = fmt::format("Active Prey {}", slotId + 1);
@@ -5001,7 +5017,7 @@ void ProtocolGame::sendCyclopediaCharacterInspection() {
 	// Outfit description
 	playerDescriptionSize++;
 	msg.addString("Outfit");
-	if (const auto outfit = Outfits::getInstance().getOutfitByLookType(player, player->getDefaultOutfit().lookType)) {
+	if (const auto outfit = Outfits::getInstance().getOutfitByLookType(subject, subject->getDefaultOutfit().lookType)) {
 		msg.addString(outfit->name);
 	} else {
 		msg.addString("unknown");
@@ -5549,12 +5565,14 @@ void ProtocolGame::sendBlessStatus() {
 
 	// Ignore Twist of Fate (Id 1)
 	uint8_t blessCount = 0;
+	uint16_t blessingsMask = 0;
 	for (auto bless : magic_enum::enum_values<Blessings>()) {
-		if (bless == Blessings::TwistOfFate) {
-			continue;
-		}
-		if (player->hasBlessing(enumToValue(bless))) {
-			blessCount++;
+		auto val = enumToValue(bless);
+		if (player->hasBlessing(val)) {
+			blessingsMask |= (1 << val);
+			if (bless != Blessings::TwistOfFate) {
+				blessCount++;
+			}
 		}
 	}
 
@@ -5565,7 +5583,7 @@ void ProtocolGame::sendBlessStatus() {
 		msg.add<uint16_t>(blessCount >= 5 ? 0x01 : 0x00);
 	} else {
 		bool glow = player->getVocationId() > VOCATION_NONE && ((g_configManager().getBoolean(INVENTORY_GLOW) && blessCount >= 5) || player->getLevel() < g_configManager().getNumber(ADVENTURERSBLESSING_LEVEL));
-		msg.add<uint16_t>(glow ? 1 : 0); // Show up the glowing effect in items if you have all blesses or adventurer's blessing
+		msg.add<uint16_t>(blessingsMask > 0 ? blessingsMask : (glow ? 1 : 0)); // Bitwise blessings mask or glow flag
 		msg.addByte((blessCount >= 7) ? 3 : ((blessCount >= 5) ? 2 : 1)); // 1 = Disabled | 2 = normal | 3 = green
 	}
 
@@ -6138,14 +6156,14 @@ void ProtocolGame::sendSpellDataModification(const std::vector<std::tuple<uint16
 	writeToOutputBuffer(out);
 }
 
-void ProtocolGame::sendGemAtelierGemRevealed(uint32_t gemId) {
+void ProtocolGame::sendGemAtelierGemRevealed(uint16_t gemIndex) {
 	if (!player || oldProtocol) {
 		return;
 	}
 
 	NetworkMessage out;
 	out.addByte(0xC5);
-	out.add<uint32_t>(gemId);
+	out.add<uint32_t>(gemIndex);
 	writeToOutputBuffer(out);
 }
 
@@ -6455,8 +6473,8 @@ void ProtocolGame::sendSaleItemList(const std::vector<ShopBlock> &shopVector, co
 		if (search != inventoryMap.end()) {
 			customCurrencyValue += static_cast<uint64_t>(search->second);
 		}
-		// CIP: non-gold NPC currency is 0x3C (0x02 is guild bank gold).
-		sendResourceBalance(oldProtocol ? RESOURCE_INVENTORY_MONEY : RESOURCE_NPC_TRADE_QUEST_FLAG_CURRENCY, customCurrencyValue);
+		// CIP: non-gold NPC currency.
+		sendResourceBalance(oldProtocol ? RESOURCE_INVENTORY_MONEY : RESOURCE_INVENTORY_CURRENCY_CUSTOM, customCurrencyValue);
 	}
 
 	NetworkMessage msg;
@@ -11983,7 +12001,7 @@ void ProtocolGame::sendWeaponProficiencyExperience(const uint16_t itemId, const 
 	msg.addByte(0x5C);
 	msg.add<uint16_t>(itemId);
 	msg.add<uint32_t>(experience);
-	msg.addByte(0x01);
+	msg.addByte(0x00);
 
 	writeToOutputBuffer(msg);
 }
