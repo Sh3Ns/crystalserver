@@ -94,10 +94,31 @@ jobs:
           echo "VCPKG_GIT_COMMIT_ID=$vcpkgCommitId" >> "$GITHUB_ENV"
 
       - name: Get vcpkg commit id from vcpkg.json
+        id: bootstrap-vcpkg
         uses: lukka/run-vcpkg@main
+        continue-on-error: true
         with:
           vcpkgGitURL: "https://github.com/microsoft/vcpkg.git"
           vcpkgGitCommitId: ${{ env.VCPKG_GIT_COMMIT_ID }}
+
+      - name: Retry vcpkg bootstrap after download failure
+        if: ${{ steps.bootstrap-vcpkg.outcome == 'failure' }}
+        run: |
+          if [ ! -x ./vcpkg/bootstrap-vcpkg.sh ]; then
+            echo "vcpkg checkout is unavailable; cannot retry bootstrap." >&2
+            exit 1
+          fi
+
+          for attempt in 1 2 3; do
+            echo "Retrying vcpkg bootstrap ($attempt/3)..."
+            if ./vcpkg/bootstrap-vcpkg.sh; then
+              exit 0
+            fi
+            sleep $((attempt * 10))
+          done
+
+          echo "vcpkg bootstrap failed after 3 retries." >&2
+          exit 1
 
       - name: Get latest CMake and ninja
         uses: lukka/get-cmake@main
